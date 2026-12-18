@@ -11,7 +11,7 @@
   .card { background: #fff; border-radius: 16px; padding: 32px 24px; width: 88%;
           max-width: 360px; text-align: center; box-shadow: 0 2px 12px rgba(0,0,0,.08); }
   .big { font-size: 22px; font-weight: 700; margin: 12px 0; }
-  .sub { color: #666; font-size: 15px; line-height: 1.6; }
+  .sub { color: #666; font-size: 15px; line-height: 1.6; white-space: pre-line; }
   .err { color: #c0392b; }
   .warn { color: #b9570a; font-size: 15px; line-height: 1.6; margin-top: 16px;
           padding-top: 16px; border-top: 1px solid #eee; white-space: pre-line; }
@@ -29,6 +29,9 @@
   <div class="warn" id="notice" hidden></div>
 </div>
 <script>
+// One scope: the statement page is written into this window, and its own
+// globals (step, show, note) would replace any of these with the same name.
+(function () {
   // Served from a static host, not Apps Script: inside HtmlService's iframe
   // liff.init() never resolves (docs/2026-08-23-代打防偽調查.md).
   var LIFF_ID = '2011210214-NWcJccll';
@@ -47,6 +50,8 @@
   }
   var KIND = fromUrl('kind');
   var VIEW = fromUrl('view');
+  // 「2026-12-16 21:50 下班」, from a ？ tapped on the ?key= page.
+  var FIX = fromUrl('fix');
   var FALLBACK = '請在聊天室輸入「' + (KIND || '上班') + '」，改用連結打卡。';
 
   function render(icon, title, detail, isErr) {
@@ -65,11 +70,127 @@
     })]);
   }
 
+  // Every visit is kept on the phone until it ends well. A visit that fails is
+  // reported at once; one that cannot be sent, or that the person closed half
+  // way, is reported by the next visit. Names and tokens are never stored.
+  var OPENING = '開啟 LINE';
+  var TRACE_LETTERS = 'BCDFGHJKLMNPQRSTVWXZ';
+  var OPS_FALLBACK = {};
+  var NO_STORAGE = false;
+  var OP = null;
+
+  function ops() {
+    if (NO_STORAGE) return OPS_FALLBACK;
+    try { return JSON.parse(localStorage.getItem('ops')) || {}; } catch (e) { return OPS_FALLBACK; }
+  }
+  function editOps(change) {
+    var all = ops();
+    change(all);
+    Object.keys(all).sort(function (a, b) { return all[b].at - all[a].at; }).slice(20)
+      .forEach(function (k) { delete all[k]; });
+    OPS_FALLBACK = all;
+    try { localStorage.setItem('ops', JSON.stringify(all)); } catch (e) { NO_STORAGE = true; }
+  }
+  function saveOp() { editOps(function (all) { all[OP.trace] = OP; }); }
+
+  function device() {
+    var ua = navigator.userAgent;
+    return [/iPhone OS [\d_]+|iPad|Android [\d.]+/, /Line\/[\d.]+/]
+      .map(function (re) { return (ua.match(re) || [''])[0]; }).join(' ').trim() || ua.slice(0, 80);
+  }
+
+  function begin(feature, name) {
+    // liff.init() and liff.login() reload this page: still the same visit.
+    var last = null;
+    try { last = ops()[sessionStorage.getItem('trace')]; } catch (e) { /* a new visit */ }
+    if (last && name === OPENING && last.step === OPENING && !last.kind
+        && last.feature === feature && Date.now() - last.at < 120000) OP = last;
+    else {
+      var trace = '';
+      while (trace.length < 6) trace += TRACE_LETTERS[Math.floor(Math.random() * TRACE_LETTERS.length)];
+      OP = { trace: trace, feature: feature, at: Date.now(), device: device(), userId: '' };
+      try {
+        OP.userId = localStorage.getItem('who') || '';
+        sessionStorage.setItem('trace', trace);
+      } catch (e) { /* reported without a name */ }
+    }
+    step(name);
+  }
+
+  function step(name) {
+    OP.step = name;
+    OP.since = Date.now();
+    saveOp();
+  }
+
+  // Remembered, because a visit that fails before sign-in has no other name.
+  function signedIn() {
+    try {
+      var who = (liff.getDecodedIDToken() || {}).sub || '';
+      if (!who) return;
+      OP.userId = who;
+      localStorage.setItem('who', who);
+    } catch (e) { /* a name on a report is never worth a punch */ }
+  }
+
+  function finish() {
+    editOps(function (all) { delete all[OP.trace]; });
+    flush();
+  }
+
+  function fail(err) {
+    OP.kind = '錯誤';
+    OP.message = String((err && err.message) || err);
+    OP.seconds = (Date.now() - OP.since) / 1000;
+    saveOp();
+    flush();
+    return '\n錯誤代碼 ' + OP.trace;
+  }
+
+  // One at a time: two at once would both send what neither has deleted yet.
+  var FLUSHING = Promise.resolve();
+  function flush() {
+    FLUSHING = FLUSHING.then(function () {
+      var all = ops();
+      var keys = Object.keys(all).filter(function (k) { return k !== OP.trace || all[k].kind; }).slice(0, 10);
+      if (!keys.length) return;
+      return send({ type: 'liffReport', reports: keys.map(function (k) { return all[k]; }) }).then(function (r) {
+        if (r.ok) editOps(function (now) { keys.forEach(function (k) { delete now[k]; }); });
+      });
+    }).catch(function () { /* kept for the next visit */ });
+  }
+
   // text/plain keeps this a simple request, so there is no CORS preflight,
   // which Apps Script cannot answer.
-  function post(body) {
+  function send(body) {
     return within(30000, fetch(EXEC_URL, { method: 'POST', body: JSON.stringify(body) })
       .then(function (r) { return r.json(); }));
+  }
+
+  function post(body) {
+    var t0 = Date.now();
+    var op = OP;
+    var name = op.step;
+    body.trace = op.trace;
+    return send(body).then(function (r) {
+      var seconds = (Date.now() - t0) / 1000;
+      if (seconds >= 10) editOps(function (all) {
+        all[op.trace + t0] = { trace: op.trace, kind: '過慢', feature: op.feature, step: name, at: t0,
+                               seconds: seconds, device: op.device, userId: op.userId };
+      });
+      return r;
+    });
+  }
+
+  // Not a bare liff.init(): when the SDK did not load, that throws outside the
+  // promise, and the page stays on 準備中… with no message.
+  function initLiff() {
+    return within(10000, Promise.resolve().then(function () { return liff.init({ liffId: LIFF_ID }); }));
+  }
+
+  function refused(r) {
+    render('⚠️', r.message, r.code ? '錯誤代碼 ' + r.code : '', true);
+    finish();
   }
 
   function locate() {
@@ -88,7 +209,10 @@
       var n = document.getElementById('notice');
       n.textContent = '⚠️ ' + r.notice;
       n.hidden = false;
-    }).catch(function () {});
+    }).catch(function (err) {
+      begin('漏打卡提醒', '讀取提醒');
+      fail(err);
+    });
   }
 
   function egressIp() {
@@ -107,7 +231,7 @@
   function confirmTap(session) {
     var hm = new Date().toTimeString().slice(0, 5);
     render(EMOJI[session + KIND] || '⏰', '確認' + (session ? session + '診' : '') + KIND + '打卡？',
-      '現在時間 ' + hm, false);
+      '現在時間 ' + hm + '。還沒打卡，按下按鈕才算完成。', false);
     var go = document.getElementById('go');
     go.textContent = KIND + '打卡';
     go.hidden = false;
@@ -139,17 +263,20 @@
     var failed = '請在聊天室輸入「查詢出勤」，改用連結查詢。';
     document.title = '出勤紀錄';
     render('⏳', '載入中…', '', false);
-    within(10000, liff.init({ liffId: LIFF_ID }))
+    begin('查詢出勤', OPENING);
+    initLiff()
       .then(function () {
         if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }
         var idToken = liff.getIDToken();
         if (!idToken) throw new Error('no id token');
+        signedIn();
+        step('載入出勤紀錄');
         return post({ type: 'liffStatement', idToken: idToken }).then(function (r) {
-          if (!r.ok) { render('⚠️', r.message, '', true); return; }
-          replacePage(r.html, function () { addCorrectionForm(idToken); });
+          if (!r.ok) { refused(r); return; }
+          replacePage(r.html, function () { addCorrectionForm(idToken); finish(); });
         });
       })
-      .catch(function () { render('⚠️', '無法載入出勤紀錄', failed, true); });
+      .catch(function (err) { render('⚠️', '無法載入出勤紀錄', failed + fail(err), true); });
   }
 
   // LIFF only: the ?key= page has no LINE identity to file a 補簽 under. The
@@ -252,34 +379,52 @@
       var kind = form.querySelector('input[name=fixkind]:checked');
       send.disabled = true;
       say('送出中…', false);
+      begin('補簽', '送出補簽');
       post({
         type: 'liffCorrection', idToken: liff.getIDToken() || idToken,
         date: date.value, time: document.getElementById('fixtime').value,
         kind: kind ? kind.value : '', reason: document.getElementById('fixreason').value
       }).then(function (r) {
-        say(r.message, !r.ok);
+        say(r.message + (r.code ? '\n錯誤代碼 ' + r.code : ''), !r.ok);
+        finish();
         if (r.ok) { form.reset(); ampm(); }
-      }).catch(function () {
-        say('補簽沒有送出成功，請在聊天室輸入「/補簽」改用指令申請。', true);
+      }).catch(function (err) {
+        say('補簽沒有送出成功，請在聊天室輸入「/補簽」改用指令申請。' + fail(err), true);
       }).then(function () { send.disabled = false; });
     };
+
+    // Matched against the page's own ？ ends, so one already filed opens nothing.
+    var ends = FIX ? [].slice.call(document.querySelectorAll('[data-fix-kind]')) : [];
+    for (var i = 0; i < ends.length; i++) {
+      var at = [ends[i].getAttribute('data-fix-date'), ends[i].getAttribute('data-fix-time'), ends[i].getAttribute('data-fix-kind')];
+      if (at.join(' ') === FIX) { open(ends[i]); break; }
+    }
   }
 
   if (VIEW === 'statement') openStatement();
-  else if (KIND !== '上班' && KIND !== '下班') render('⚠️', '無法完成打卡', FALLBACK, true);
-  else Promise.all([within(10000, liff.init({ liffId: LIFF_ID })), egressIp()])
+  else if (KIND !== '上班' && KIND !== '下班') {
+    begin('打卡', OPENING);
+    render('⚠️', '無法完成打卡', FALLBACK + fail('網址沒有指定上班或下班：' + KIND), true);
+  }
+  else {
+    render('⏳', '準備中…', '還沒打卡，請等按鈕出現後按下。', false);
+    begin(KIND + '打卡', OPENING);
+    Promise.all([initLiff(), egressIp()])
     .then(function (got) {
       if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return null; }
       var idToken = liff.getIDToken();
       if (!idToken) throw new Error('no id token');
+      signedIn();
+      step('打卡前檢查');
       var req = { type: 'liffPrepare', idToken: idToken, kind: KIND, ip: got[1],
                   lat: null, lng: null, acc: null, ipMs: IP_MS, gpsMs: null, gpsTried: true };
       // Identity, the window and duplicate checks, and GPS are all settled
       // here, before the button shows, so the tap waits only for the write.
       return post(req).then(function (p) {
-        if (!p.ok) { render('⚠️', p.message, '', true); return null; }
+        if (!p.ok) { refused(p); return null; }
         req.type = 'liffPunch';
         req.ticket = p.ticket;
+        if (p.needLocation) step('取得定位');
         var located = !p.needLocation ? Promise.resolve() : locate().then(function (pos) {
           req.gpsMs = GPS_MS;
           if (pos) {
@@ -288,16 +433,22 @@
             req.acc = Math.round(pos.coords.accuracy);
           }
         });
-        return located.then(function () { return confirmTap(p.session || ''); })
-          .then(function () { return post(req); });
+        return located.then(function () {
+          step('等待按下打卡');
+          flush();
+          return confirmTap(p.session || '');
+        }).then(function () { step('寫入打卡'); return post(req); });
       }).then(function (r) {
         if (r === null) return;
-        if (!r.ok) { render('⚠️', r.message, '', true); return; }
+        if (!r.ok) { refused(r); return; }
         render('✅', r.message, '', false);
+        finish();
         showNotice(idToken);
       });
     })
-    .catch(function () { render('⚠️', '無法完成打卡', FALLBACK, true); });
+    .catch(function (err) { render('⚠️', '無法完成打卡', FALLBACK + fail(err), true); });
+  }
+})();
 </script>
 </body>
 </html>
