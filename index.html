@@ -133,8 +133,16 @@
     } catch (e) { /* a name on a report is never worth a punch */ }
   }
 
+  // An unfinished visit of the same family as the one running now waits for
+  // it: if this one ends, that one was replaced, not failed. 上班 and 下班 are
+  // one family, because the person may have opened the wrong one first.
+  function family(f) { return /打卡$/.test(f) ? '打卡' : f; }
+  function sibling(o) { return !o.kind && family(o.feature) === family(OP.feature); }
+
   function finish() {
-    editOps(function (all) { delete all[OP.trace]; });
+    editOps(function (all) {
+      Object.keys(all).forEach(function (k) { if (sibling(all[k])) delete all[k]; });
+    });
     flush();
   }
 
@@ -151,8 +159,14 @@
   var FLUSHING = Promise.resolve();
   function flush() {
     FLUSHING = FLUSHING.then(function () {
+      // An unfinished visit older than an hour is no longer news.
+      editOps(function (all) {
+        Object.keys(all).forEach(function (k) { if (!all[k].kind && Date.now() - all[k].at > 3600000) delete all[k]; });
+      });
       var all = ops();
-      var keys = Object.keys(all).filter(function (k) { return k !== OP.trace || all[k].kind; }).slice(0, 10);
+      var keys = Object.keys(all).filter(function (k) {
+        return all[k].kind || (k !== OP.trace && (OP.kind || !sibling(all[k])));
+      }).slice(0, 10);
       if (!keys.length) return;
       return send({ type: 'liffReport', reports: keys.map(function (k) { return all[k]; }) }).then(function (r) {
         if (r.ok) editOps(function (now) { keys.forEach(function (k) { delete now[k]; }); });
