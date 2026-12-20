@@ -190,7 +190,8 @@
       var seconds = (Date.now() - t0) / 1000;
       if (seconds >= 10) editOps(function (all) {
         all[op.trace + t0] = { trace: op.trace, kind: '過慢', feature: op.feature, step: name, at: t0,
-                               seconds: seconds, device: op.device, userId: op.userId };
+                               seconds: seconds, device: op.device, userId: op.userId,
+                               message: (r && r.timing) || '' };
       });
       return r;
     });
@@ -218,15 +219,14 @@
   }
 
   function showNotice(idToken) {
+    begin('漏打卡提醒', '讀取提醒');
     post({ type: 'liffNotice', idToken: idToken }).then(function (r) {
+      finish();
       if (!r.notice) return;
       var n = document.getElementById('notice');
       n.textContent = '⚠️ ' + r.notice;
       n.hidden = false;
-    }).catch(function (err) {
-      begin('漏打卡提醒', '讀取提醒');
-      fail(err);
-    });
+    }).catch(function (err) { fail(err); });
   }
 
   function egressIp() {
