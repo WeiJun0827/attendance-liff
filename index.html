@@ -220,13 +220,25 @@
 
   function showNotice(idToken) {
     begin('漏打卡提醒', '讀取提醒');
+    // The punch is already in. A notice the person never saw is not a fault:
+    // closing or locking the page freezes the request, so it is not kept for
+    // the next visit to report, and a failure after the page was hidden is dropped.
+    var op = OP;
+    editOps(function (all) { delete all[op.trace]; });
+    var hidden = document.hidden;
+    function onHide() { if (document.hidden) hidden = true; }
+    document.addEventListener('visibilitychange', onHide);
     post({ type: 'liffNotice', idToken: idToken }).then(function (r) {
+      document.removeEventListener('visibilitychange', onHide);
       finish();
       if (!r.notice) return;
       var n = document.getElementById('notice');
       n.textContent = '⚠️ ' + r.notice;
       n.hidden = false;
-    }).catch(function (err) { fail(err); });
+    }).catch(function (err) {
+      document.removeEventListener('visibilitychange', onHide);
+      if (!hidden) fail(err);
+    });
   }
 
   function egressIp() {
