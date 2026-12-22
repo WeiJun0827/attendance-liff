@@ -117,7 +117,12 @@
     step(name);
   }
 
+  // iOS cuts a page's requests when it goes to the background, so a failure says if it did.
+  var WENT_HIDDEN = false;
+  document.addEventListener('visibilitychange', function () { if (document.hidden) WENT_HIDDEN = true; });
+
   function step(name) {
+    WENT_HIDDEN = document.hidden;
     OP.step = name;
     OP.since = Date.now();
     saveOp();
@@ -148,7 +153,8 @@
 
   function fail(err) {
     OP.kind = '錯誤';
-    OP.message = String((err && err.message) || err);
+    OP.message = String((err && err.message) || err)
+      + (WENT_HIDDEN ? '（途中切到背景）' : '') + (navigator.onLine === false ? '（手機離線）' : '');
     OP.seconds = (Date.now() - OP.since) / 1000;
     saveOp();
     flush();
@@ -178,7 +184,11 @@
   // which Apps Script cannot answer.
   function send(body) {
     return within(30000, fetch(EXEC_URL, { method: 'POST', body: JSON.stringify(body) })
-      .then(function (r) { return r.json(); }));
+      .then(function (r) {
+        return r.json().catch(function (err) {
+          throw new Error('回應讀取失敗 HTTP ' + r.status + '：' + ((err && err.message) || err));
+        });
+      }));
   }
 
   function post(body) {
