@@ -442,7 +442,9 @@
     + 'border:1px solid #d8dbe0;border-radius:999px;padding:13px 20px;background:#fff;color:#222;font-size:16px;font-weight:700;'
     + 'box-shadow:0 2px 12px rgba(0,0,0,.2)}'
     + '#roster{position:fixed;inset:0;z-index:3;background:#f6f7f9;display:flex;flex-direction:column}'
-    + '#roster .bar{display:flex;height:auto;overflow:visible;margin:0;padding:12px;gap:8px;align-items:center}'
+    + '#roster .bar{display:flex;height:auto;overflow:visible;margin:0;padding:12px;gap:8px;align-items:center;position:relative}'
+    + '#rostertip{position:absolute;right:12px;top:62px;z-index:1;padding:10px 14px;border-radius:10px;background:#222;color:#fff;font-size:15px}'
+    + '#rostertip::before{content:"";position:absolute;right:68px;top:-6px;border:6px solid transparent;border-top:0;border-bottom-color:#222}'
     + '#rostermonths{display:flex;gap:8px}'
     + '#roster button{font-size:16px;padding:10px 14px;border:1px solid #d8dbe0;border-radius:10px;background:#fff;color:#222}'
     + '#roster button[aria-pressed=true]{background:#3d4451;color:#fff;border-color:#3d4451}'
@@ -466,24 +468,6 @@
   var SAVE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>';
   var CLOSE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 
-  // iOS saves from its share sheet, which must open inside the tap itself. Android's sheet has no
-  // 儲存圖片, so Android downloads. LINE's own browser drops a download without a word: there the
-  // same picture opens in the phone's browser (`page`), where the same button works.
-  function save(file, page) {
-    if (/iPhone|iPad/.test(navigator.userAgent) && navigator.canShare && navigator.canShare({ files: [file] })) {
-      return navigator.share({ files: [file] }).catch(function (err) { if (!err || err.name !== 'AbortError') throw err; });
-    }
-    return Promise.resolve().then(function () {
-      if (liff.isInClient()) { liff.openWindow({ url: page, external: true }); return; }
-      var a = document.createElement('a');
-      a.href = URL.createObjectURL(file);
-      a.download = file.name;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    });
-  }
-
   // A PNG and not the SVG itself: LINE's long-press menu saves only a bitmap. 2x, so that it can be zoomed.
   function toPng(p) {
     return within(15000, new Promise(function (resolve, reject) {
@@ -494,10 +478,7 @@
           canvas.width = p.width * 2;
           canvas.height = p.height * 2;
           canvas.getContext('2d').drawImage(svg, 0, 0, canvas.width, canvas.height);
-          canvas.toBlob(function (blob) {
-            if (!blob) { reject(new Error('班表圖片無法產生')); return; }
-            resolve({ url: canvas.toDataURL('image/png'), file: new File([blob], p.name, { type: 'image/png' }) });
-          }, 'image/png');
+          resolve(canvas.toDataURL('image/png'));
         } catch (err) { reject(err); }
       };
       svg.onerror = function () { reject(new Error('班表圖片無法產生')); };
@@ -543,7 +524,8 @@
     view.hidden = true;
     view.innerHTML = '<div class="bar"><span id="rostermonths"></span>'
       + '<button type="button" class="icon" id="rostersave" aria-label="儲存圖片" hidden>' + SAVE_ICON + '</button>'
-      + '<button type="button" class="icon" id="rosterclose" aria-label="關閉">' + CLOSE_ICON + '</button></div>'
+      + '<button type="button" class="icon" id="rosterclose" aria-label="關閉">' + CLOSE_ICON + '</button>'
+      + '<div id="rostertip" role="status" hidden>長按圖片即可儲存</div></div>'
       + '<div class="msg" id="rostermsg" role="status"></div><button type="button" id="rosterretry" hidden>重試</button>'
       + '<div id="rosterpics"></div><div class="tabs" id="rosterbranches" hidden></div>';
     document.body.appendChild(view);
@@ -554,8 +536,16 @@
     var saveBtn = document.getElementById('rostersave');
     var branches = document.getElementById('rosterbranches');
     var retry = document.getElementById('rosterretry');
+    var tip = document.getElementById('rostertip');
+    var tipTimer = 0;
+    // LINE's own browser drops a download without a word, so the button says what does work there.
+    saveBtn.onclick = function () {
+      clearTimeout(tipTimer);
+      tip.hidden = false;
+      tipTimer = setTimeout(function () { tip.hidden = true; }, 3000);
+    };
     // Which 院所 is showing. Kept when the month changes.
-    var branch = fromUrl('branch') === '1' ? 1 : 0;
+    var branch = 0;
     // Closing or changing month while a picture is still being drawn drops that picture.
     var turn = 0;
 
@@ -573,7 +563,7 @@
       pics.textContent = '';
       pics.className = '';
       saveBtn.hidden = true;
-      saveBtn.onclick = null;
+      tip.hidden = true;
       branches.hidden = true;
     }
 
@@ -594,12 +584,12 @@
         b.setAttribute('aria-pressed', b.getAttribute('data-month') === roster.month ? 'true' : 'false');
       });
       say('圖片產生中…', false);
-      return Promise.all(roster.pictures.map(toPng)).then(function (shots) {
+      return Promise.all(roster.pictures.map(toPng)).then(function (urls) {
         if (mine !== turn) return;
-        var imgs = shots.map(function (shot) {
+        var imgs = urls.map(function (url, i) {
           var img = document.createElement('img');
-          img.alt = shot.file.name;
-          img.src = shot.url;
+          img.alt = roster.pictures[i].name;
+          img.src = url;
           img.onclick = zoom;
           pics.appendChild(img);
           return img;
@@ -611,19 +601,16 @@
           [].forEach.call(branches.children, function (b, i) { b.setAttribute('aria-pressed', i === n ? 'true' : 'false'); });
         }
         branches.textContent = '';
-        shots.forEach(function (shot, i) {
+        roster.pictures.forEach(function (p, i) {
           var b = document.createElement('button');
           b.type = 'button';
-          b.textContent = roster.pictures[i].branch;
+          b.textContent = p.branch;
           b.onclick = function () { pick(i); };
           branches.appendChild(b);
         });
         branches.hidden = false;
-        pick(branch < shots.length ? branch : 0);
+        pick(branch < imgs.length ? branch : 0);
         saveBtn.hidden = false;
-        saveBtn.onclick = function () {
-          save(shots[branch].file, location.origin + location.pathname + '?view=roster&month=' + roster.month + '&branch=' + branch).catch(function (err) { say('無法儲存圖片。' + fail(err), true); });
-        };
         say([notice, roster.dutyNote].filter(Boolean).map(function (t) { return '⚠️ ' + t; }).join('\n'), false);
       });
     }
@@ -660,8 +647,7 @@
           months.appendChild(b);
         });
         step('產生班表圖片');
-        var asked = r.rosters.filter(function (x) { return x.month === fromUrl('month'); })[0];
-        return draw(asked || r.rosters[0]).then(function () { if (op === OP) finish(); });
+        return draw(r.rosters[0]).then(function () { if (op === OP) finish(); });
       }).catch(function (err) { failed(op, err); });
     };
     retry.onclick = btn.onclick;
