@@ -23,7 +23,7 @@
 <body>
 <div class="card">
   <div id="icon" style="font-size:40px">⏳</div>
-  <div class="big" id="title">處理中…</div>
+  <div class="big" id="title">載入中…</div>
   <div class="sub" id="detail"></div>
   <button type="button" id="go" hidden></button>
   <div class="warn" id="notice" hidden></div>
@@ -54,6 +54,8 @@
   // 「2026-12-16 21:50 下班」, from a ？ tapped on the ?key= page.
   var FIX = fromUrl('fix');
   var FALLBACK = '請在聊天室輸入「' + (KIND || '上班') + '」，改用連結打卡。';
+
+  var LOADING = '載入中…';
 
   function render(icon, title, detail, isErr) {
     document.getElementById('icon').textContent = icon;
@@ -297,9 +299,8 @@
   // The server returns the same page the ?key= link serves, whole; writing it
   // over this one runs its own script, so the two never drift apart.
   function openStatement() {
-    var failed = '請在聊天室輸入「查詢出勤」，改用連結查詢。';
     document.title = '出勤紀錄';
-    render('⏳', '載入中…', '', false);
+    render('⏳', LOADING, '', false);
     begin('查詢出勤', OPENING);
     initLiff()
       .then(function () {
@@ -307,13 +308,21 @@
         var idToken = liff.getIDToken();
         if (!idToken) throw new Error('no id token');
         signedIn();
-        step('載入出勤紀錄');
-        return post({ type: 'liffStatement', idToken: idToken }).then(function (r) {
-          if (!r.ok) { refused(r); return; }
-          replacePage(r.html, function () { addCorrectionForm(idToken); addRosterView(idToken); finish(); });
-        });
+        return loadStatement(idToken);
       })
-      .catch(function (err) { render('⚠️', '無法載入出勤紀錄', failed + fail(err), true); });
+      .catch(noStatement);
+  }
+
+  function loadStatement(idToken) {
+    step('載入出勤紀錄');
+    return post({ type: 'liffStatement', idToken: idToken }).then(function (r) {
+      if (!r.ok) { refused(r); return; }
+      replacePage(r.html, function () { addCorrectionForm(idToken); addRosterView(idToken); finish(); });
+    });
+  }
+
+  function noStatement(err) {
+    render('⚠️', '無法載入出勤紀錄', '請在聊天室輸入「查詢出勤」，改用連結查詢。' + fail(err), true);
   }
 
   // LIFF only: the ?key= page has no LINE identity to file a 補簽 under. The
@@ -445,19 +454,24 @@
     + '#roster .bar{display:flex;height:auto;overflow:visible;margin:0;padding:12px;gap:8px;align-items:center;position:relative}'
     + '#rostertip{position:absolute;right:12px;top:62px;z-index:1;padding:10px 14px;border-radius:10px;background:#222;color:#fff;font-size:15px}'
     + '#rostertip::before{content:"";position:absolute;right:68px;top:-6px;border:6px solid transparent;border-top:0;border-bottom-color:#222}'
-    + '#rostermonths{display:flex;gap:8px}'
+    + '#rostermonths{display:flex;gap:8px;margin-right:auto}'
     + '#roster button{font-size:16px;padding:10px 14px;border:1px solid #d8dbe0;border-radius:10px;background:#fff;color:#222}'
     + '#roster button[aria-pressed=true]{background:#3d4451;color:#fff;border-color:#3d4451}'
     + '#roster .bar .icon{display:flex;padding:10px;border-radius:999px}'
     + '#roster .icon svg{width:22px;height:22px;fill:none;stroke:#222;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}'
-    + '#roster #rosterclose{margin-left:auto}'
-    + '#roster #rostersave{margin-left:auto;background:#06c755;border-color:#06c755}'
-    + '#roster #rostersave:not([hidden])+#rosterclose{margin-left:0}'
+    + '#roster #rosterstatement{border-radius:999px}'
+    + '#roster #rostersave{background:#06c755;border-color:#06c755}'
     + '#roster #rostersave svg{stroke:#fff}'
     + '#roster .msg{font-size:15px;line-height:1.6;margin:0 12px 12px;white-space:pre-line;text-align:center}'
     + '#roster .msg.err{color:#c0392b}'
     + '#roster #rosterretry{align-self:center;padding:12px 28px}'
     // The picture alone scrolls, so the bar and the tabs stay in reach at any zoom.
+    // The same card as this page's own, which is gone once the statement page is written over it.
+    + '#rosterload{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;pointer-events:none;'
+    + 'font-family:-apple-system,"Noto Sans TC",sans-serif;line-height:normal}'
+    + '#rosterload div{background:#fff;border-radius:16px;padding:32px 24px;width:88%;max-width:360px;text-align:center;box-shadow:0 2px 12px rgba(0,0,0,.08)}'
+    + '#rosterload span{display:block;font-size:40px}'
+    + '#rosterload b{display:block;font-size:22px;font-weight:700;margin:12px 0}'
     + '#rosterpics{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch;padding:0 12px 12px}'
     + '#rosterpics img{display:block;width:100%;height:auto;border-radius:8px;cursor:zoom-in}'
     + '#rosterpics.zoom img{width:250%;max-width:none;cursor:zoom-out}'
@@ -489,7 +503,7 @@
   // The pasted link: sign in, then the roster at once, without the statement page behind it.
   function openRoster() {
     document.title = '班表';
-    render('📅', '班表', '', false);
+    render('⏳', LOADING, '', false);
     begin('查看班表', OPENING);
     initLiff()
       .then(function () {
@@ -523,10 +537,12 @@
     view.id = 'roster';
     view.hidden = true;
     view.innerHTML = '<div class="bar"><span id="rostermonths"></span>'
+      + '<button type="button" id="rosterstatement" aria-label="查詢出勤" hidden>出勤</button>'
       + '<button type="button" class="icon" id="rostersave" aria-label="儲存圖片" hidden>' + SAVE_ICON + '</button>'
       + '<button type="button" class="icon" id="rosterclose" aria-label="關閉">' + CLOSE_ICON + '</button>'
       + '<div id="rostertip" role="status" hidden>長按圖片即可儲存</div></div>'
       + '<div class="msg" id="rostermsg" role="status"></div><button type="button" id="rosterretry" hidden>重試</button>'
+      + '<div id="rosterload" role="status" hidden><div><span>⏳</span><b>' + LOADING + '</b></div></div>'
       + '<div id="rosterpics"></div><div class="tabs" id="rosterbranches" hidden></div>';
     document.body.appendChild(view);
 
@@ -536,6 +552,7 @@
     var saveBtn = document.getElementById('rostersave');
     var branches = document.getElementById('rosterbranches');
     var retry = document.getElementById('rosterretry');
+    var load = document.getElementById('rosterload');
     var tip = document.getElementById('rostertip');
     var tipTimer = 0;
     // LINE's own browser drops a download without a word, so the button says what does work there.
@@ -549,7 +566,13 @@
     // Closing or changing month while a picture is still being drawn drops that picture.
     var turn = 0;
 
+    function busy() {
+      say('', false);
+      load.hidden = false;
+    }
+
     function say(text, isErr, canRetry) {
+      load.hidden = true;
       retry.hidden = !canRetry;
       msg.textContent = text;
       msg.hidden = text === '';
@@ -583,7 +606,7 @@
       [].forEach.call(months.children, function (b) {
         b.setAttribute('aria-pressed', b.getAttribute('data-month') === roster.month ? 'true' : 'false');
       });
-      say('圖片產生中…', false);
+      busy();
       return Promise.all(roster.pictures.map(toPng)).then(function (urls) {
         if (mine !== turn) return;
         var imgs = urls.map(function (url, i) {
@@ -626,7 +649,7 @@
       view.hidden = false;
       months.textContent = '';
       clear();
-      say('載入中…', false);
+      busy();
       begin('查看班表', '載入班表');
       var op = OP;
       post({ type: 'liffRoster', idToken: liff.getIDToken() || idToken }).then(function (r) {
@@ -651,6 +674,18 @@
       }).catch(function (err) { failed(op, err); });
     };
     retry.onclick = btn.onclick;
+    // From the statement page, × already goes back to it.
+    var toStatement = document.getElementById('rosterstatement');
+    toStatement.hidden = !direct;
+    toStatement.onclick = function () {
+      turn++;
+      view.hidden = true;
+      document.title = '出勤紀錄';
+      render('⏳', LOADING, '', false);
+      finish();
+      begin('查詢出勤', '載入出勤紀錄');
+      loadStatement(liff.getIDToken() || idToken).catch(noStatement);
+    };
     document.getElementById('rosterclose').onclick = function () {
       turn++;
       view.hidden = true;
@@ -669,7 +704,7 @@
     render('⚠️', '無法完成打卡', FALLBACK + fail('網址沒有指定上班或下班：' + KIND), true);
   }
   else {
-    render('⏳', '準備中…', '還沒打卡，請等按鈕出現後按下。', false);
+    render('⏳', LOADING, '還沒打卡，請等按鈕出現後按下。', false);
     begin(KIND + '打卡', OPENING);
     Promise.all([initLiff(), egressIp()])
     .then(function (got) {
