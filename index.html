@@ -466,23 +466,22 @@
   var SAVE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>';
   var CLOSE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
 
-  // The share sheet where the phone has one (iOS and Android offer 儲存圖片 in it), else a plain
-  // download. share() must run inside the tap itself, so the file is made before it.
-  // Resolves to false when only the download was possible: a WebView may drop it silently.
-  function save(file) {
-    if (navigator.canShare && navigator.canShare({ files: [file] })) {
-      return navigator.share({ files: [file] }).then(function () { return true; }, function (err) {
-        if (err && err.name === 'AbortError') return true;
-        throw err;
-      });
+  // iOS saves from its share sheet, which must open inside the tap itself. Android's sheet has no
+  // 儲存圖片, so Android downloads. LINE's own browser drops a download without a word: there the
+  // same picture opens in the phone's browser (`page`), where the same button works.
+  function save(file, page) {
+    if (/iPhone|iPad/.test(navigator.userAgent) && navigator.canShare && navigator.canShare({ files: [file] })) {
+      return navigator.share({ files: [file] }).catch(function (err) { if (!err || err.name !== 'AbortError') throw err; });
     }
-    var a = document.createElement('a');
-    a.href = URL.createObjectURL(file);
-    a.download = file.name;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    return Promise.resolve(false);
+    return Promise.resolve().then(function () {
+      if (liff.isInClient()) { liff.openWindow({ url: page, external: true }); return; }
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(file);
+      a.download = file.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
   }
 
   // A PNG and not the SVG itself: LINE's long-press menu saves only a bitmap. 2x, so that it can be zoomed.
@@ -513,6 +512,9 @@
     begin('查看班表', OPENING);
     initLiff()
       .then(function () {
+        // A phone's browser keeps the sign-in after its ID token expires, and the server refuses that token.
+        var token = liff.isLoggedIn() ? liff.getDecodedIDToken() : null;
+        if (!liff.isInClient() && token && token.exp * 1000 < Date.now() + 60000) liff.logout();
         if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }
         var idToken = liff.getIDToken();
         if (!idToken) throw new Error('no id token');
@@ -553,7 +555,7 @@
     var branches = document.getElementById('rosterbranches');
     var retry = document.getElementById('rosterretry');
     // Which 院所 is showing. Kept when the month changes.
-    var branch = 0;
+    var branch = fromUrl('branch') === '1' ? 1 : 0;
     // Closing or changing month while a picture is still being drawn drops that picture.
     var turn = 0;
 
@@ -620,9 +622,7 @@
         pick(branch < shots.length ? branch : 0);
         saveBtn.hidden = false;
         saveBtn.onclick = function () {
-          save(shots[branch].file).then(function (sure) {
-            if (mine === turn && !sure && liff.isInClient()) say('如果沒有存到，請長按圖片儲存。', false);
-          }).catch(function (err) { say('無法儲存圖片。' + fail(err), true); });
+          save(shots[branch].file, location.origin + location.pathname + '?view=roster&month=' + roster.month + '&branch=' + branch).catch(function (err) { say('無法儲存圖片。' + fail(err), true); });
         };
         say([notice, roster.dutyNote].filter(Boolean).map(function (t) { return '⚠️ ' + t; }).join('\n'), false);
       });
@@ -660,7 +660,8 @@
           months.appendChild(b);
         });
         step('產生班表圖片');
-        return draw(r.rosters[0]).then(function () { if (op === OP) finish(); });
+        var asked = r.rosters.filter(function (x) { return x.month === fromUrl('month'); })[0];
+        return draw(asked || r.rosters[0]).then(function () { if (op === OP) finish(); });
       }).catch(function (err) { failed(op, err); });
     };
     retry.onclick = btn.onclick;
