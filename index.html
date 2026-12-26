@@ -40,7 +40,8 @@
   var IP_MS = null;
   var GPS_MS = null;
 
-  // The rich menu opens liff.line.me/<id>?kind=上班 or ?view=statement. LINE
+  // The rich menu opens liff.line.me/<id>?kind=上班 or ?view=statement, and the roster link
+  // pasted into a group is ?view=roster. LINE
   // first hands the query over inside liff.state, then liff.init() reloads with
   // it in place.
   function fromUrl(name) {
@@ -309,7 +310,7 @@
         step('載入出勤紀錄');
         return post({ type: 'liffStatement', idToken: idToken }).then(function (r) {
           if (!r.ok) { refused(r); return; }
-          replacePage(r.html, function () { addCorrectionForm(idToken); finish(); });
+          replacePage(r.html, function () { addCorrectionForm(idToken); addRosterView(idToken); finish(); });
         });
       })
       .catch(function (err) { render('⚠️', '無法載入出勤紀錄', failed + fail(err), true); });
@@ -437,7 +438,245 @@
     }
   }
 
+  var ROSTER_CSS = '#rosterbtn{position:fixed;left:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:1;'
+    + 'border:1px solid #d8dbe0;border-radius:999px;padding:13px 20px;background:#fff;color:#222;font-size:16px;font-weight:700;'
+    + 'box-shadow:0 2px 12px rgba(0,0,0,.2)}'
+    + '#roster{position:fixed;inset:0;z-index:3;background:#f6f7f9;display:flex;flex-direction:column}'
+    + '#roster .bar{display:flex;height:auto;overflow:visible;margin:0;padding:12px;gap:8px;align-items:center}'
+    + '#rostermonths{display:flex;gap:8px}'
+    + '#roster button{font-size:16px;padding:10px 14px;border:1px solid #d8dbe0;border-radius:10px;background:#fff;color:#222}'
+    + '#roster button[aria-pressed=true]{background:#3d4451;color:#fff;border-color:#3d4451}'
+    + '#roster .bar .icon{display:flex;padding:10px;border-radius:999px}'
+    + '#roster .icon svg{width:22px;height:22px;fill:none;stroke:#222;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}'
+    + '#roster #rosterclose{margin-left:auto}'
+    + '#roster #rostersave{margin-left:auto;background:#06c755;border-color:#06c755}'
+    + '#roster #rostersave:not([hidden])+#rosterclose{margin-left:0}'
+    + '#roster #rostersave svg{stroke:#fff}'
+    + '#roster .msg{font-size:15px;line-height:1.6;margin:0 12px 12px;white-space:pre-line;text-align:center}'
+    + '#roster .msg.err{color:#c0392b}'
+    + '#roster #rosterretry{align-self:center;padding:12px 28px}'
+    // The picture alone scrolls, so the bar and the tabs stay in reach at any zoom.
+    + '#rosterpics{flex:1;min-height:0;overflow:auto;-webkit-overflow-scrolling:touch;padding:0 12px 12px}'
+    + '#rosterpics img{display:block;width:100%;height:auto;border-radius:8px;cursor:zoom-in}'
+    + '#rosterpics.zoom img{width:250%;max-width:none;cursor:zoom-out}'
+    + '#roster .tabs{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));box-shadow:0 -2px 12px rgba(0,0,0,.12)}'
+    + '#roster .tabs button{flex:1;font-size:18px;padding:14px 0}'
+    + '#roster[hidden],#roster [hidden]{display:none!important}';
+
+  var SAVE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>';
+  var CLOSE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
+
+  // The share sheet where the phone has one (iOS and Android offer 儲存圖片 in it), else a plain
+  // download. share() must run inside the tap itself, so the file is made before it.
+  // Resolves to false when only the download was possible: a WebView may drop it silently.
+  function save(file) {
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      return navigator.share({ files: [file] }).then(function () { return true; }, function (err) {
+        if (err && err.name === 'AbortError') return true;
+        throw err;
+      });
+    }
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(file);
+    a.download = file.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return Promise.resolve(false);
+  }
+
+  // A PNG and not the SVG itself: LINE's long-press menu saves only a bitmap. 2x, so that it can be zoomed.
+  function toPng(p) {
+    return within(15000, new Promise(function (resolve, reject) {
+      var svg = new Image();
+      svg.onload = function () {
+        try {
+          var canvas = document.createElement('canvas');
+          canvas.width = p.width * 2;
+          canvas.height = p.height * 2;
+          canvas.getContext('2d').drawImage(svg, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob(function (blob) {
+            if (!blob) { reject(new Error('班表圖片無法產生')); return; }
+            resolve({ url: canvas.toDataURL('image/png'), file: new File([blob], p.name, { type: 'image/png' }) });
+          }, 'image/png');
+        } catch (err) { reject(err); }
+      };
+      svg.onerror = function () { reject(new Error('班表圖片無法產生')); };
+      svg.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(p.svg);
+    }));
+  }
+
+  // The pasted link: sign in, then the roster at once, without the statement page behind it.
+  function openRoster() {
+    document.title = '班表';
+    render('📅', '班表', '', false);
+    begin('查看班表', OPENING);
+    initLiff()
+      .then(function () {
+        if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }
+        var idToken = liff.getIDToken();
+        if (!idToken) throw new Error('no id token');
+        signedIn();
+        finish();
+        addRosterView(idToken, true);
+      })
+      .catch(function (err) { render('⚠️', '無法載入班表', '請重新開啟連結，或在聊天室點「查詢出勤」。' + fail(err), true); });
+  }
+
+  // LIFF only, like the 補簽 form: the server needs the LINE identity. This file is
+  // public, so the roster comes from the server on each open and is never kept.
+  function addRosterView(idToken, direct) {
+    var style = document.createElement('style');
+    style.textContent = ROSTER_CSS;
+    document.head.appendChild(style);
+
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.id = 'rosterbtn';
+    btn.textContent = '查看班表';
+    if (!direct) document.body.appendChild(btn);
+
+    var view = document.createElement('div');
+    view.id = 'roster';
+    view.hidden = true;
+    view.innerHTML = '<div class="bar"><span id="rostermonths"></span>'
+      + '<button type="button" class="icon" id="rostersave" aria-label="儲存圖片" hidden>' + SAVE_ICON + '</button>'
+      + '<button type="button" class="icon" id="rosterclose" aria-label="關閉">' + CLOSE_ICON + '</button></div>'
+      + '<div class="msg" id="rostermsg" role="status"></div><button type="button" id="rosterretry" hidden>重試</button>'
+      + '<div id="rosterpics"></div><div class="tabs" id="rosterbranches" hidden></div>';
+    document.body.appendChild(view);
+
+    var months = document.getElementById('rostermonths');
+    var msg = document.getElementById('rostermsg');
+    var pics = document.getElementById('rosterpics');
+    var saveBtn = document.getElementById('rostersave');
+    var branches = document.getElementById('rosterbranches');
+    var retry = document.getElementById('rosterretry');
+    // Which 院所 is showing. Kept when the month changes.
+    var branch = 0;
+    // Closing or changing month while a picture is still being drawn drops that picture.
+    var turn = 0;
+
+    function say(text, isErr, canRetry) {
+      retry.hidden = !canRetry;
+      msg.textContent = text;
+      msg.hidden = text === '';
+      msg.className = isErr ? 'msg err' : 'msg';
+    }
+
+    var notice = '';
+
+    // Nothing to save or switch until a picture is drawn, and never the picture before it.
+    function clear() {
+      pics.textContent = '';
+      pics.className = '';
+      saveBtn.hidden = true;
+      saveBtn.onclick = null;
+      branches.hidden = true;
+    }
+
+    // Tap to zoom, tap again to go back. The point under the finger stays there.
+    function zoom(e) {
+      var img = e.currentTarget;
+      var was = img.getBoundingClientRect();
+      pics.classList.toggle('zoom');
+      var now = img.getBoundingClientRect();
+      pics.scrollLeft += now.left + (e.clientX - was.left) / was.width * now.width - e.clientX;
+      pics.scrollTop += now.top + (e.clientY - was.top) / was.height * now.height - e.clientY;
+    }
+
+    function draw(roster) {
+      var mine = ++turn;
+      clear();
+      [].forEach.call(months.children, function (b) {
+        b.setAttribute('aria-pressed', b.getAttribute('data-month') === roster.month ? 'true' : 'false');
+      });
+      say('圖片產生中…', false);
+      return Promise.all(roster.pictures.map(toPng)).then(function (shots) {
+        if (mine !== turn) return;
+        var imgs = shots.map(function (shot) {
+          var img = document.createElement('img');
+          img.alt = shot.file.name;
+          img.src = shot.url;
+          img.onclick = zoom;
+          pics.appendChild(img);
+          return img;
+        });
+        // Every picture is already in the page: a tab only hides the others.
+        function pick(n) {
+          branch = n;
+          imgs.forEach(function (img, i) { img.hidden = i !== n; });
+          [].forEach.call(branches.children, function (b, i) { b.setAttribute('aria-pressed', i === n ? 'true' : 'false'); });
+        }
+        branches.textContent = '';
+        shots.forEach(function (shot, i) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.textContent = roster.pictures[i].branch;
+          b.onclick = function () { pick(i); };
+          branches.appendChild(b);
+        });
+        branches.hidden = false;
+        pick(branch < shots.length ? branch : 0);
+        saveBtn.hidden = false;
+        saveBtn.onclick = function () {
+          save(shots[branch].file).then(function (sure) {
+            if (mine === turn && !sure && liff.isInClient()) say('如果沒有存到，請長按圖片儲存。', false);
+          }).catch(function (err) { say('無法儲存圖片。' + fail(err), true); });
+        };
+        say([notice, roster.dutyNote].filter(Boolean).map(function (t) { return '⚠️ ' + t; }).join('\n'), false);
+      });
+    }
+
+    // OP is the newest visit: a failure of one that was closed or replaced is not its failure.
+    function failed(op, err) {
+      if (op !== OP || view.hidden) return;
+      say('無法載入班表。' + fail(err), true, true);
+    }
+
+    btn.onclick = function () {
+      var mine = ++turn;
+      view.hidden = false;
+      months.textContent = '';
+      clear();
+      say('載入中…', false);
+      begin('查看班表', '載入班表');
+      var op = OP;
+      post({ type: 'liffRoster', idToken: liff.getIDToken() || idToken }).then(function (r) {
+        if (mine !== turn) { if (op === OP) finish(); return; }
+        if (!r.ok) { say(r.message + (r.code ? '\n錯誤代碼 ' + r.code : ''), true, !!r.code); finish(); return; }
+        if (r.rosters.length === 0) { say(r.message, false); finish(); return; }
+        notice = r.message;
+        r.rosters.forEach(function (roster) {
+          var b = document.createElement('button');
+          b.type = 'button';
+          b.setAttribute('data-month', roster.month);
+          b.textContent = Number(roster.month.slice(5)) + ' 月';
+          b.onclick = function () {
+            begin('查看班表', '產生班表圖片');
+            var op = OP;
+            draw(roster).then(function () { if (op === OP) finish(); }).catch(function (err) { failed(op, err); });
+          };
+          months.appendChild(b);
+        });
+        step('產生班表圖片');
+        return draw(r.rosters[0]).then(function () { if (op === OP) finish(); });
+      }).catch(function (err) { failed(op, err); });
+    };
+    retry.onclick = btn.onclick;
+    document.getElementById('rosterclose').onclick = function () {
+      turn++;
+      view.hidden = true;
+      if (!direct) return;
+      // Nothing is behind a pasted link, so closing leaves LINE's window; a browser has no window to close.
+      try { liff.closeWindow(); } catch (e) { /* not inside LINE */ }
+      render('📅', '班表', '可以關閉這個頁面了。', false);
+    };
+    if (direct) btn.onclick();
+  }
+
   if (VIEW === 'statement') openStatement();
+  else if (VIEW === 'roster') openRoster();
   else if (KIND !== '上班' && KIND !== '下班') {
     begin('打卡', OPENING);
     render('⚠️', '無法完成打卡', FALLBACK + fail('網址沒有指定上班或下班：' + KIND), true);
