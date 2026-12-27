@@ -81,6 +81,9 @@
   var OPS_FALLBACK = {};
   var NO_STORAGE = false;
   var OP = null;
+  // Temporary: one 計時 row for each visit that ends well. Set to false to stop.
+  var TIME_VISITS = true;
+  var WAIT_FOR_TAP = '等待按下打卡';
 
   function ops() {
     if (NO_STORAGE) return OPS_FALLBACK;
@@ -112,6 +115,7 @@
       var trace = '';
       while (trace.length < 6) trace += TRACE_LETTERS[Math.floor(Math.random() * TRACE_LETTERS.length)];
       OP = { trace: trace, feature: feature, at: Date.now(), device: device(), userId: '' };
+      if (name === OPENING) OP.laps = [['載入頁面', Math.round(T0), '']];
       try {
         OP.userId = localStorage.getItem('who') || '';
         sessionStorage.setItem('trace', trace);
@@ -124,7 +128,26 @@
   var WENT_HIDDEN = false;
   document.addEventListener('visibilitychange', function () { if (document.hidden) WENT_HIDDEN = true; });
 
+  // Closes the running step. A step that LINE's own reload cut in two gives two laps.
+  function lap() {
+    if (!OP.since) return;
+    (OP.laps = OP.laps || []).push([OP.step + (WENT_HIDDEN ? '（切到背景）' : ''), Date.now() - OP.since, OP.server || '']);
+    OP.since = 0;
+    OP.server = '';
+  }
+
+  /** The visit's 計時 row. Its seconds leave out the wait for the person's own tap. */
+  function timed() {
+    lap();
+    var laps = OP.laps || [];
+    var ms = laps.reduce(function (sum, l) { return l[0].indexOf(WAIT_FOR_TAP) === 0 ? sum : sum + l[1]; }, 0);
+    return { trace: OP.trace, kind: '計時', feature: OP.feature, step: '各階段', at: OP.at, seconds: ms / 1000,
+             device: OP.device, userId: OP.userId,
+             message: laps.map(function (l) { return l[0] + ' ' + l[1] + (l[2] ? '（' + l[2] + '）' : ''); }).join('・') };
+  }
+
   function step(name) {
+    lap();
     WENT_HIDDEN = document.hidden;
     OP.step = name;
     OP.since = Date.now();
@@ -148,7 +171,10 @@
   function sibling(o) { return !o.kind && family(o.feature) === family(OP.feature); }
 
   function finish() {
+    // finish() can run twice for one visit; the first call closed its last step.
+    var row = TIME_VISITS && !OP.kind && OP.since ? timed() : null;
     editOps(function (all) {
+      if (row) all[OP.trace + 'T'] = row;
       Object.keys(all).forEach(function (k) { if (sibling(all[k])) delete all[k]; });
     });
     flush();
@@ -200,6 +226,7 @@
     var name = op.step;
     body.trace = op.trace;
     return send(body).then(function (r) {
+      op.server = (r && r.timing) || '';
       var seconds = (Date.now() - t0) / 1000;
       if (seconds >= 10) editOps(function (all) {
         all[op.trace + t0] = { trace: op.trace, kind: '過慢', feature: op.feature, step: name, at: t0,
@@ -731,7 +758,7 @@
           }
         });
         return located.then(function () {
-          step('等待按下打卡');
+          step(WAIT_FOR_TAP);
           flush();
           return confirmTap(p.session || '');
         }).then(function () { step('寫入打卡'); return post(req); });
