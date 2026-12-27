@@ -288,15 +288,10 @@
   }
 
   // A mis-tapped menu button must write nothing, so the punch waits for this
-  // tap. Identity and IP are fetched meanwhile, so the tap costs one request.
-  var EMOJI = {
-    '早上班': '🌅', '午上班': '🏙️', '晚上班': '🌃',
-    '早下班': '🍱', '午下班': '☕', '晚下班': '🏠'
-  };
-
-  function confirmTap(session) {
+  // tap. Nothing is checked before it: a refusal shows after the tap.
+  function confirmTap() {
     var hm = new Date().toTimeString().slice(0, 5);
-    render(EMOJI[session + KIND] || '⏰', '確認' + (session ? session + '診' : '') + KIND + '打卡？',
+    render('⏰', '確認' + KIND + '打卡？',
       '現在時間 ' + hm + '。還沒打卡，按下按鈕才算完成。', false);
     var go = document.getElementById('go');
     go.textContent = KIND + '打卡';
@@ -733,37 +728,38 @@
   else {
     render('⏳', LOADING, '還沒打卡，請等按鈕出現後按下。', false);
     begin(KIND + '打卡', OPENING);
-    Promise.all([initLiff(), egressIp()])
-    .then(function (got) {
-      if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return null; }
+    var ip = egressIp();
+    initLiff().then(function () {
+      if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }
       var idToken = liff.getIDToken();
       if (!idToken) throw new Error('no id token');
       signedIn();
-      step('打卡前檢查');
-      var req = { type: 'liffPrepare', idToken: idToken, kind: KIND, ip: got[1],
-                  lat: null, lng: null, acc: null, ipMs: IP_MS, gpsMs: null, gpsTried: true };
-      // Identity, the window and duplicate checks, and GPS are all settled
-      // here, before the button shows, so the tap waits only for the write.
-      return post(req).then(function (p) {
-        if (!p.ok) { refused(p); return null; }
-        req.type = 'liffPunch';
-        req.ticket = p.ticket;
-        if (p.needLocation) step('取得定位');
-        var located = !p.needLocation ? Promise.resolve() : locate().then(function (pos) {
+      step(WAIT_FOR_TAP);
+      flush();
+      var req = { type: 'liffPunch', idToken: idToken, kind: KIND, lat: null, lng: null, acc: null,
+                  gpsMs: null, gpsTried: false };
+      return confirmTap().then(function () { step('寫入打卡'); return ip; }).then(function (addr) {
+        req.ip = addr;
+        req.ipMs = IP_MS;
+        return post(req);
+      }).then(function (r) {
+        if (!r.needLocation) return r;
+        // Off clinic Wi-Fi: nothing is written yet. Ask for GPS, then send again.
+        req.ticket = r.ticket;
+        req.gpsTried = true;
+        step('取得定位');
+        render('📍', '正在確認位置…', '還沒完成打卡，請不要關閉這個頁面。', false);
+        return locate().then(function (pos) {
           req.gpsMs = GPS_MS;
           if (pos) {
             req.lat = pos.coords.latitude;
             req.lng = pos.coords.longitude;
             req.acc = Math.round(pos.coords.accuracy);
           }
+          step('寫入打卡');
+          return post(req);
         });
-        return located.then(function () {
-          step(WAIT_FOR_TAP);
-          flush();
-          return confirmTap(p.session || '');
-        }).then(function () { step('寫入打卡'); return post(req); });
       }).then(function (r) {
-        if (r === null) return;
         if (!r.ok) { refused(r); return; }
         render('✅', r.message, '', false);
         finish();
