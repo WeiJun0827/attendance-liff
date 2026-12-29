@@ -342,10 +342,91 @@
 
   function loadStatement(idToken) {
     step('載入出勤紀錄');
-    return post({ type: 'liffStatement', idToken: idToken }).then(function (r) {
-      if (!r.ok) { refused(r); return; }
-      replacePage(r.html, function () { addCorrectionForm(idToken); addRosterView(idToken); finish(); });
+    var asked = post({ type: 'liffStatement', idToken: idToken });
+    var saved = savedStatement();
+    if (!saved) {
+      return asked.then(function (r) {
+        if (!r.ok) { refused(r); return; }
+        keepStatement(r.html);
+        replacePage(r.html, function () { addCorrectionForm(idToken); addRosterView(idToken); finish(); });
+      });
+    }
+    var op = OP;
+    asked.catch(function () { /* handled below, once the kept page is drawn */ });
+    return new Promise(function (drawn) { replacePage(saved.html, drawn); }).then(function () {
+      op.early = Math.max(1, Date.now() - op.since);
+      var say = markKept(saved.at);
+      return asked.then(function (r) {
+        if (!r.ok && r.code) { say(NOT_UPDATED + '\n錯誤代碼 ' + r.code); finish(); return; }
+        if (!r.ok) {
+          localStorage.removeItem('statement');
+          document.body.textContent = '';
+          document.body.appendChild(say(r.message));
+          finish();
+          return;
+        }
+        keepStatement(r.html);
+        var ready = function () { addCorrectionForm(idToken); addRosterView(idToken); finish(); };
+        if (r.html === saved.html) { say(''); ready(); return; }
+        // The page itself remembers the person and the month on screen.
+        var y = window.scrollY;
+        replacePage(r.html, function () { window.scrollTo(0, y); ready(); });
+      }).catch(function (err) { say(NOT_UPDATED + fail(err)); });
     });
+  }
+
+  var NOT_UPDATED = '無法更新，目前顯示上次載入的紀錄。\n要申請補簽，請重新開啟頁面。';
+
+  // The statement shown last, kept on the phone. Not last month's: its 本月 is another month.
+  function savedStatement() {
+    try {
+      var saved = JSON.parse(localStorage.getItem('statement'));
+      return OP.userId && saved.who === OP.userId && ymd(new Date(saved.at)).slice(0, 7) === ymd(new Date()).slice(0, 7) ? saved : null;
+    } catch (e) { return null; }
+  }
+
+  // ponytail: 1.5 million characters. LINE's browser gives this site about 5 MB, and the failure reports need room there.
+  function keepStatement(html) {
+    try {
+      localStorage.removeItem('statement');
+      if (html.length <= 1500000) localStorage.setItem('statement', JSON.stringify({ who: OP.userId, at: Date.now(), html: html }));
+    } catch (e) { /* no room: the next visit waits for the server */ }
+  }
+
+  /**
+   * Says that the page on screen is the kept one. Until the new one is in, a ？ does nothing:
+   * the punch it asks for may be there already. Returns a function that changes the text, or
+   * takes the marks away for ''.
+   */
+  function markKept(at) {
+    var style = document.createElement('style');
+    style.textContent = KEPT_CSS;
+    document.head.appendChild(style);
+    var bar = document.createElement('div');
+    bar.className = 'topbar';
+    bar.setAttribute('role', 'progressbar');
+    bar.setAttribute('aria-label', '更新出勤紀錄');
+    bar.innerHTML = '<i></i>';
+    document.body.appendChild(bar);
+    var note = document.createElement('div');
+    note.id = 'keptnote';
+    note.setAttribute('role', 'status');
+    var d = new Date(at);
+    note.textContent = '上次更新 ' + (d.getMonth() + 1) + '/' + d.getDate() + ' ' + d.toTimeString().slice(0, 5) + '，更新中…';
+    document.body.appendChild(note);
+    var block = function (e) {
+      if (e.target.closest && e.target.closest('[data-fix-kind]')) { e.stopPropagation(); e.preventDefault(); }
+    };
+    document.addEventListener('click', block, true);
+    return function (text) {
+      bar.remove();
+      note.textContent = text;
+      if (text) return note;
+      note.remove();
+      style.remove();
+      document.removeEventListener('click', block, true);
+      return null;
+    };
   }
 
   // The rosters shown last, kept on the phone: they show at once while the new ones load.
@@ -375,6 +456,16 @@
   function noStatement(err) {
     render('⚠️', '無法載入出勤紀錄', '請在聊天室輸入「查詢出勤」，改用連結查詢。' + fail(err), true);
   }
+
+  // Over the top edge, out of the layout: it shows that something is being updated without moving anything.
+  var BAR_CSS = '.topbar{position:absolute;top:0;left:0;right:0;height:3px;overflow:hidden;pointer-events:none;z-index:1}'
+    + '.topbar i{display:block;height:100%;width:40%;background:#06c755;animation:topbar 1.1s ease-in-out infinite}'
+    + '@keyframes topbar{from{transform:translateX(-100%)}to{transform:translateX(250%)}}'
+    + '@media (prefers-reduced-motion:reduce){.topbar i{width:100%;opacity:.5;animation:none}}';
+  var KEPT_CSS = BAR_CSS + '.topbar{position:fixed;z-index:2}'
+    + '#keptnote{position:fixed;left:16px;right:16px;bottom:calc(16px + env(safe-area-inset-bottom));z-index:1;'
+    + 'width:fit-content;margin:0 auto;padding:10px 18px;border-radius:20px;background:#fff;color:#444;font-size:14px;'
+    + 'line-height:1.6;text-align:center;white-space:pre-line;box-shadow:0 2px 12px rgba(0,0,0,.2)}';
 
   // LIFF only: the ?key= page has no LINE identity to file a 補簽 under. The
   // server files it for the token's owner, whichever person is on screen.
@@ -528,11 +619,7 @@
     + '#rosterpics.zoom img{width:250%;max-width:none;cursor:zoom-out}'
     + '#roster .tabs{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));box-shadow:0 -2px 12px rgba(0,0,0,.12)}'
     + '#roster .tabs button{flex:1;font-size:18px;padding:14px 0}'
-    // Over the top edge, out of the layout: it shows that the roster is being checked without moving anything.
-    + '#rosterbar{position:absolute;top:0;left:0;right:0;height:3px;overflow:hidden;pointer-events:none;z-index:1}'
-    + '#rosterbar i{display:block;height:100%;width:40%;background:#06c755;animation:rosterbar 1.1s ease-in-out infinite}'
-    + '@keyframes rosterbar{from{transform:translateX(-100%)}to{transform:translateX(250%)}}'
-    + '@media (prefers-reduced-motion:reduce){#rosterbar i{width:100%;opacity:.5;animation:none}}'
+    + BAR_CSS
     + '#roster[hidden],#roster [hidden]{display:none!important}';
 
   var SAVE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>';
@@ -598,7 +685,7 @@
       + '<button type="button" class="icon" id="rosterclose" aria-label="關閉">' + CLOSE_ICON + '</button>'
       + '<div id="rostertip" role="status" hidden>長按圖片即可儲存</div></div>'
       + '<div class="msg" id="rostermsg" role="status"></div><button type="button" id="rosterretry" hidden>重試</button>'
-      + '<div id="rosterbar" role="progressbar" aria-label="檢查新版班表" hidden><i></i></div>'
+      + '<div id="rosterbar" class="topbar" role="progressbar" aria-label="檢查新版班表" hidden><i></i></div>'
       + '<div id="rosterload" role="status" hidden><div><span>⏳</span><b>' + LOADING + '</b></div></div>'
       + '<div id="rosterpics"></div><div class="tabs" id="rosterbranches" hidden></div>';
     document.body.appendChild(view);
