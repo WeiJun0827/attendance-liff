@@ -18,6 +18,8 @@
   #go { margin-top: 20px; width: 100%; padding: 16px; border: 0; border-radius: 12px;
         background: #06c755; color: #fff; font-size: 20px; font-weight: 700; }
 </style>
+<link rel="preconnect" href="https://script.google.com" crossorigin>
+<link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
 <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 </head>
 <body>
@@ -75,7 +77,7 @@
 
   // Every visit is kept on the phone until it ends well. A visit that fails is
   // reported at once; one that cannot be sent, or that the person closed half
-  // way, is reported by the next visit. Names and tokens are never stored.
+  // way, is reported by the next visit. A visit holds no name and no token.
   var OPENING = '開啟 LINE';
   var TRACE_LETTERS = 'BCDFGHJKLMNPQRSTVWXZ';
   var OPS_FALLBACK = {};
@@ -131,9 +133,11 @@
   // Closes the running step. A step that LINE's own reload cut in two gives two laps.
   function lap() {
     if (!OP.since) return;
-    (OP.laps = OP.laps || []).push([OP.step + (WENT_HIDDEN ? '（切到背景）' : ''), Date.now() - OP.since, OP.server || '']);
+    var how = (OP.early ? '（' + OP.early + ' 先顯示上次版本）' : '') + (WENT_HIDDEN ? '（切到背景）' : '');
+    (OP.laps = OP.laps || []).push([OP.step + how, Date.now() - OP.since, OP.server || '']);
     OP.since = 0;
     OP.server = '';
+    OP.early = 0;
   }
 
   /** The visit's 計時 row. Its seconds leave out the wait for the person's own tap. */
@@ -330,6 +334,7 @@
         var idToken = liff.getIDToken();
         if (!idToken) throw new Error('no id token');
         signedIn();
+        PRELOAD = fetchRosters({ type: 'liffRoster', idToken: idToken, trace: OP.trace }, send).catch(function () { return null; });
         return loadStatement(idToken);
       })
       .catch(noStatement);
@@ -342,6 +347,30 @@
       replacePage(r.html, function () { addCorrectionForm(idToken); addRosterView(idToken); finish(); });
     });
   }
+
+  // The rosters shown last, kept on the phone: they show at once while the new ones load.
+  function savedRosters() {
+    try {
+      var saved = JSON.parse(localStorage.getItem('roster'));
+      if (!OP.userId || saved.who !== OP.userId) return [];
+      return saved.rosters.filter(function (r) { return r.month >= ymd(new Date()).slice(0, 7); });
+    } catch (e) { return []; }
+  }
+
+  /** Asks for the rosters and keeps the answer. A refusal, or no roster, removes the kept ones; a server error does not. */
+  function fetchRosters(body, ask) {
+    var who = OP.userId;
+    return ask(body).then(function (r) {
+      try {
+        if (r.ok && r.rosters.length) localStorage.setItem('roster', JSON.stringify({ who: who, rosters: r.rosters }));
+        else if (!r.code) localStorage.removeItem('roster');
+      } catch (e) { /* no room: the next visit waits for the server */ }
+      return r;
+    });
+  }
+
+  // Asked together with 出勤紀錄, for the 查看班表 button. Used once: a later tap asks again.
+  var PRELOAD = null;
 
   function noStatement(err) {
     render('⚠️', '無法載入出勤紀錄', '請在聊天室輸入「查詢出勤」，改用連結查詢。' + fail(err), true);
@@ -543,7 +572,7 @@
   }
 
   // LIFF only, like the 補簽 form: the server needs the LINE identity. This file is
-  // public, so the roster comes from the server on each open and is never kept.
+  // public, so no roster is written in it.
   function addRosterView(idToken, direct) {
     var style = document.createElement('style');
     style.textContent = ROSTER_CSS;
@@ -601,10 +630,19 @@
       msg.className = isErr ? 'msg err' : 'msg';
     }
 
+    // What the pictures on screen came from, and what is said above them.
+    var shown = null;
+    var status = '';
     var notice = '';
+
+    function note(isErr, canRetry) {
+      say([status].concat([notice, shown.dutyNote].filter(Boolean).map(function (t) { return '⚠️ ' + t; }))
+        .filter(Boolean).join('\n'), isErr, canRetry);
+    }
 
     // Nothing to save or switch until a picture is drawn, and never the picture before it.
     function clear() {
+      shown = null;
       pics.textContent = '';
       pics.className = '';
       saveBtn.hidden = true;
@@ -656,50 +694,107 @@
         branches.hidden = false;
         pick(branch < imgs.length ? branch : 0);
         saveBtn.hidden = false;
-        say([notice, roster.dutyNote].filter(Boolean).map(function (t) { return '⚠️ ' + t; }).join('\n'), false);
+        shown = roster;
+        note(false);
       });
     }
+
+    // Which opening of this view is on screen. Closing it makes every late answer stale.
+    var visit = 0;
 
     // OP is the newest visit: a failure of one that was closed or replaced is not its failure.
     function failed(op, err) {
       if (op !== OP || view.hidden) return;
-      say('無法載入班表。' + fail(err), true, true);
+      var code = fail(err);
+      if (!shown) { say('無法載入班表。' + code, true, true); return; }
+      status = '無法更新班表，目前顯示上次載入的版本。' + code;
+      note(true, true);
+    }
+
+    function setMonths(rosters) {
+      months.textContent = '';
+      rosters.forEach(function (roster) {
+        var b = document.createElement('button');
+        b.type = 'button';
+        b.setAttribute('data-month', roster.month);
+        b.setAttribute('aria-pressed', 'false');
+        b.textContent = Number(roster.month.slice(5)) + ' 月';
+        b.onclick = function () {
+          wanted = roster.month;
+          draw(roster).catch(function (err) { begin('查看班表', '產生班表圖片'); failed(OP, err); });
+        };
+        months.appendChild(b);
+      });
+    }
+
+    // The month the person picked, so new pictures open on it.
+    var wanted = '';
+    function pickMonth(rosters) {
+      return rosters.filter(function (r) { return r.month === wanted; })[0] || rosters[0];
     }
 
     btn.onclick = function () {
-      var mine = ++turn;
+      var me = ++visit;
       view.hidden = false;
       months.textContent = '';
+      wanted = '';
+      status = notice = '';
       clear();
       busy();
       begin('查看班表', '載入班表');
       var op = OP;
-      post({ type: 'liffRoster', idToken: liff.getIDToken() || idToken }).then(function (r) {
-        if (mine !== turn) { if (op === OP) finish(); return; }
-        if (!r.ok) { say(r.message + (r.code ? '\n錯誤代碼 ' + r.code : ''), true, !!r.code); finish(); return; }
-        if (r.rosters.length === 0) { say(r.message, false); finish(); return; }
+      var asked = PRELOAD || Promise.resolve(null);
+      PRELOAD = null;
+      var fresh = asked.then(function (r) {
+        if (r && r.ok) { op.server = r.timing || ''; return r; }
+        return fetchRosters({ type: 'liffRoster', idToken: liff.getIDToken() || idToken }, post);
+      });
+
+      var saved = savedRosters();
+      var first = Promise.resolve();
+      if (saved.length) {
+        status = '正在檢查是否有新版班表…';
+        setMonths(saved);
+        first = draw(saved[0]).then(function () { if (op.since) op.early = Date.now() - op.since; })
+          .catch(function () { saved = []; });
+      }
+      fresh.catch(function () { /* handled below, once the kept pictures are drawn */ });
+      // The kept pictures are drawn first, so neither an answer nor a failure races them.
+      first.then(function () { return fresh; }).then(function (r) {
+        if (me !== visit) { if (op === OP) finish(); return; }
+        status = '';
+        if (!r.ok && r.code && shown) {
+          status = '無法更新班表，目前顯示上次載入的版本。\n錯誤代碼 ' + r.code;
+          note(true, true);
+          finish();
+          return;
+        }
+        if (!r.ok || r.rosters.length === 0) {
+          turn++;
+          months.textContent = '';
+          clear();
+          say(r.message + (r.code ? '\n錯誤代碼 ' + r.code : ''), !r.ok, !!r.code);
+          finish();
+          return;
+        }
         notice = r.message;
-        r.rosters.forEach(function (roster) {
-          var b = document.createElement('button');
-          b.type = 'button';
-          b.setAttribute('data-month', roster.month);
-          b.textContent = Number(roster.month.slice(5)) + ' 月';
-          b.onclick = function () {
-            begin('查看班表', '產生班表圖片');
-            var op = OP;
-            draw(roster).then(function () { if (op === OP) finish(); }).catch(function (err) { failed(op, err); });
-          };
-          months.appendChild(b);
-        });
+        if (saved.length && JSON.stringify(saved) === JSON.stringify(r.rosters)) {
+          // Not while another month is being drawn: draw() says it when it ends.
+          if (shown) note(false);
+          finish();
+          return;
+        }
+        setMonths(r.rosters);
         step('產生班表圖片');
-        return draw(r.rosters[0]).then(function () { if (op === OP) finish(); });
-      }).catch(function (err) { failed(op, err); });
+        return draw(pickMonth(r.rosters)).then(function () { if (op === OP) finish(); });
+      }).catch(function (err) { if (me === visit) failed(op, err); });
     };
     retry.onclick = btn.onclick;
     // From the statement page, × already goes back to it.
     var toStatement = document.getElementById('rosterstatement');
     toStatement.hidden = !direct;
     toStatement.onclick = function () {
+      visit++;
       turn++;
       view.hidden = true;
       document.title = '出勤紀錄';
@@ -709,6 +804,7 @@
       loadStatement(liff.getIDToken() || idToken).catch(noStatement);
     };
     document.getElementById('rosterclose').onclick = function () {
+      visit++;
       turn++;
       view.hidden = true;
       if (!direct) return;
