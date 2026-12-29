@@ -528,6 +528,11 @@
     + '#rosterpics.zoom img{width:250%;max-width:none;cursor:zoom-out}'
     + '#roster .tabs{display:flex;gap:8px;padding:10px 12px calc(10px + env(safe-area-inset-bottom));box-shadow:0 -2px 12px rgba(0,0,0,.12)}'
     + '#roster .tabs button{flex:1;font-size:18px;padding:14px 0}'
+    // Over the top edge, out of the layout: it shows that the roster is being checked without moving anything.
+    + '#rosterbar{position:absolute;top:0;left:0;right:0;height:3px;overflow:hidden;pointer-events:none;z-index:1}'
+    + '#rosterbar i{display:block;height:100%;width:40%;background:#06c755;animation:rosterbar 1.1s ease-in-out infinite}'
+    + '@keyframes rosterbar{from{transform:translateX(-100%)}to{transform:translateX(250%)}}'
+    + '@media (prefers-reduced-motion:reduce){#rosterbar i{width:100%;opacity:.5;animation:none}}'
     + '#roster[hidden],#roster [hidden]{display:none!important}';
 
   var SAVE_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7 11l5 5 5-5M5 20h14"/></svg>';
@@ -593,6 +598,7 @@
       + '<button type="button" class="icon" id="rosterclose" aria-label="關閉">' + CLOSE_ICON + '</button>'
       + '<div id="rostertip" role="status" hidden>長按圖片即可儲存</div></div>'
       + '<div class="msg" id="rostermsg" role="status"></div><button type="button" id="rosterretry" hidden>重試</button>'
+      + '<div id="rosterbar" role="progressbar" aria-label="檢查新版班表" hidden><i></i></div>'
       + '<div id="rosterload" role="status" hidden><div><span>⏳</span><b>' + LOADING + '</b></div></div>'
       + '<div id="rosterpics"></div><div class="tabs" id="rosterbranches" hidden></div>';
     document.body.appendChild(view);
@@ -604,6 +610,7 @@
     var branches = document.getElementById('rosterbranches');
     var retry = document.getElementById('rosterretry');
     var load = document.getElementById('rosterload');
+    var bar = document.getElementById('rosterbar');
     var tip = document.getElementById('rostertip');
     var tipTimer = 0;
     // LINE's own browser drops a download without a word, so the button says what does work there.
@@ -705,6 +712,7 @@
     // OP is the newest visit: a failure of one that was closed or replaced is not its failure.
     function failed(op, err) {
       if (op !== OP || view.hidden) return;
+      bar.hidden = true;
       var code = fail(err);
       if (!shown) { say('無法載入班表。' + code, true, true); return; }
       status = '無法更新班表，目前顯示上次載入的版本。' + code;
@@ -739,6 +747,7 @@
       months.textContent = '';
       wanted = '';
       status = notice = '';
+      bar.hidden = true;
       clear();
       busy();
       begin('查看班表', '載入班表');
@@ -753,7 +762,7 @@
       var saved = savedRosters();
       var first = Promise.resolve();
       if (saved.length) {
-        status = '正在檢查是否有新版班表…';
+        bar.hidden = false;
         setMonths(saved);
         first = draw(saved[0]).then(function () { if (op.since) op.early = Date.now() - op.since; })
           .catch(function () { saved = []; });
@@ -762,6 +771,7 @@
       // The kept pictures are drawn first, so neither an answer nor a failure races them.
       first.then(function () { return fresh; }).then(function (r) {
         if (me !== visit) { if (op === OP) finish(); return; }
+        bar.hidden = true;
         status = '';
         if (!r.ok && r.code && shown) {
           status = '無法更新班表，目前顯示上次載入的版本。\n錯誤代碼 ' + r.code;
@@ -795,6 +805,7 @@
     toStatement.hidden = !direct;
     toStatement.onclick = function () {
       visit++;
+      bar.hidden = true;
       turn++;
       view.hidden = true;
       document.title = '出勤紀錄';
@@ -805,6 +816,7 @@
     };
     document.getElementById('rosterclose').onclick = function () {
       visit++;
+      bar.hidden = true;
       turn++;
       view.hidden = true;
       if (!direct) return;
